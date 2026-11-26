@@ -16,12 +16,14 @@ npm start
 
 Abrí [http://localhost:3000](http://localhost:3000) en el navegador.
 
-La base de datos se crea automáticamente en `database/barberia.db` junto con las tablas y los datos iniciales de barberos y servicios.
+La base de datos se crea automáticamente en `database/barberia.db` junto con las tablas y los datos iniciales de barberos y servicios. Al reservar, el cliente primero elige un peluquero, ve los servicios asignados y luego selecciona uno. Las asignaciones se administran desde el panel del barbero.
 
 ## API
 
 - `GET /api/servicios`
 - `GET /api/barberos`
+- `POST /api/barberos` (agregar peluquero desde administración)
+- `POST /api/servicios` y `PATCH /api/servicios/:id` (requieren `barbero_ids` con uno o más peluqueros)
 - `GET /api/turnos`
 - `GET /api/turnos?fecha=AAAA-MM-DD`
 - `POST /api/turnos`

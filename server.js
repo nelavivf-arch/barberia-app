@@ -23,18 +23,21 @@ function dbRunAsync(sql, params = []) {
     });
   });
 }
-db.serialize(() => {
-  db.run('PRAGMA foreign_keys = ON');
-
-  db.run(`
+function dbAllAsync(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.all(sql, params, (error, rows) => error ? reject(error) : resolve(rows));
+  });
+}
+async function initializeDatabase() {
+  await dbRunAsync('PRAGMA foreign_keys = ON');
+  await dbRunAsync(`
     CREATE TABLE IF NOT EXISTS barberos (
       id INTEGER PRIMARY KEY,
       nombre TEXT NOT NULL,
       especialidad TEXT NOT NULL
     )
   `);
-
-  db.run(`
+  await dbRunAsync(`
     CREATE TABLE IF NOT EXISTS servicios (
       id INTEGER PRIMARY KEY,
       nombre TEXT NOT NULL,
@@ -42,8 +45,7 @@ db.serialize(() => {
       duracion INTEGER NOT NULL
     )
   `);
-
-  db.run(`
+  await dbRunAsync(`
     CREATE TABLE IF NOT EXISTS turnos (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       cliente_nombre TEXT NOT NULL,
@@ -56,10 +58,11 @@ db.serialize(() => {
       FOREIGN KEY(barbero_id) REFERENCES barberos(id)
     )
   `);
-
-  db.run("ALTER TABLE turnos ADD COLUMN estado TEXT NOT NULL DEFAULT 'confirmado'", () => {});
-
-  db.run(`
+  const turnColumns = await dbAllAsync('PRAGMA table_info(turnos)');
+  if (!turnColumns.some((column) => column.name === 'estado')) {
+    await dbRunAsync("ALTER TABLE turnos ADD COLUMN estado TEXT NOT NULL DEFAULT 'confirmado'");
+  }
+  await dbRunAsync(`
     CREATE TABLE IF NOT EXISTS eventos_turno (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       tipo TEXT NOT NULL,
@@ -70,36 +73,53 @@ db.serialize(() => {
       creado_en TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
   `);
+  await dbRunAsync(`
+    CREATE TABLE IF NOT EXISTS barbero_servicios (
+      barbero_id INTEGER NOT NULL REFERENCES barberos(id) ON DELETE CASCADE,
+      servicio_id INTEGER NOT NULL REFERENCES servicios(id) ON DELETE CASCADE,
+      PRIMARY KEY (barbero_id, servicio_id)
+    )
+  `);
+  await dbRunAsync('CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY)');
 
-  // Seed inicial
-  db.get('SELECT COUNT(*) AS total FROM barberos', [], (err, row) => {
-    if (row && row.total === 0) {
-      const stmt = db.prepare('INSERT INTO barberos (id, nombre, especialidad) VALUES (?, ?, ?)');
-      [
-        [1, 'Cristiano', 'Cortes y estilos'],
-        [2, 'Di Lollo', 'El más vacilador'],
-        [3, 'Máximo', 'El mejor en todo']
-      ].forEach((barbero) => stmt.run(barbero));
-      stmt.finalize();
+  const barberCount = await dbGetAsync('SELECT COUNT(*) AS total FROM barberos');
+  if (barberCount.total === 0) {
+    for (const barber of [
+      [1, 'Cristiano', 'Cortes y estilos'],
+      [2, 'Di Lollo', 'El más vacilador'],
+      [3, 'Máximo', 'El mejor en todo']
+    ]) {
+      await dbRunAsync('INSERT INTO barberos (id, nombre, especialidad) VALUES (?, ?, ?)', barber);
     }
-  });
+  }
+  await dbRunAsync("UPDATE barberos SET nombre = 'Cristiano', especialidad = 'Cortes y estilos' WHERE id = 1");
+  await dbRunAsync("UPDATE barberos SET nombre = 'Di Lollo', especialidad = 'El más vacilador' WHERE id = 2");
+  await dbRunAsync("UPDATE barberos SET nombre = 'Máximo', especialidad = 'El mejor en todo' WHERE id = 3");
 
-  db.run("UPDATE barberos SET nombre = 'Cristiano', especialidad = 'Cortes y estilos' WHERE id = 1");
-  db.run("UPDATE barberos SET nombre = 'Di Lollo', especialidad = 'El más vacilador' WHERE id = 2");
-  db.run("UPDATE barberos SET nombre = 'Máximo', especialidad = 'El mejor en todo' WHERE id = 3");
-
-  db.get('SELECT COUNT(*) AS total FROM servicios', [], (err, row) => {
-    if (row && row.total === 0) {
-      const stmt = db.prepare('INSERT INTO servicios (id, nombre, precio, duracion) VALUES (?, ?, ?, ?)');
-      [
-        [1, 'Corte Clásico', 8000, 30],
-        [2, 'Corte + Barba', 12000, 60],
-        [3, 'Afeitado Completo', 7000, 30]
-      ].forEach((servicio) => stmt.run(servicio));
-      stmt.finalize();
+  const serviceCount = await dbGetAsync('SELECT COUNT(*) AS total FROM servicios');
+  if (serviceCount.total === 0) {
+    for (const service of [
+      [1, 'Corte Clásico', 8000, 30],
+      [2, 'Corte + Barba', 12000, 60],
+      [3, 'Afeitado Completo', 7000, 30]
+    ]) {
+      await dbRunAsync('INSERT INTO servicios (id, nombre, precio, duracion) VALUES (?, ?, ?, ?)', service);
     }
-  });
-});
+  }
+
+  const migration = await dbGetAsync('SELECT id FROM schema_migrations WHERE id = ?', ['barbero_servicios_v1']);
+  if (!migration) {
+    await dbRunAsync('BEGIN IMMEDIATE');
+    try {
+      await dbRunAsync('INSERT INTO barbero_servicios (barbero_id, servicio_id) SELECT barberos.id, servicios.id FROM barberos CROSS JOIN servicios');
+      await dbRunAsync('INSERT INTO schema_migrations (id) VALUES (?)', ['barbero_servicios_v1']);
+      await dbRunAsync('COMMIT');
+    } catch (error) {
+      await dbRunAsync('ROLLBACK');
+      throw error;
+    }
+  }
+}
 
 app.use(cors({ origin: true, credentials: true }));
 app.use(express.json());
@@ -179,10 +199,46 @@ app.get('/api/servicios', (req, res) => {
 });
 
 app.get('/api/barberos', (req, res) => {
-  db.all('SELECT * FROM barberos ORDER BY id', [], (err, rows) => {
+  db.all(`
+    SELECT barberos.*, servicios.id AS servicio_id, servicios.nombre AS servicio_nombre,
+      servicios.precio AS servicio_precio, servicios.duracion AS servicio_duracion
+    FROM barberos
+    LEFT JOIN barbero_servicios ON barbero_servicios.barbero_id = barberos.id
+    LEFT JOIN servicios ON servicios.id = barbero_servicios.servicio_id
+    ORDER BY barberos.id, servicios.id
+  `, [], (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
-    res.json(rows);
+    const barbers = new Map();
+    for (const row of rows) {
+      if (!barbers.has(row.id)) barbers.set(row.id, { id: row.id, nombre: row.nombre, especialidad: row.especialidad, servicios: [] });
+      if (row.servicio_id !== null) {
+        barbers.get(row.id).servicios.push({
+          id: row.servicio_id,
+          nombre: row.servicio_nombre,
+          precio: row.servicio_precio,
+          duracion: row.servicio_duracion
+        });
+      }
+    }
+    res.json([...barbers.values()]);
   });
+});
+
+app.post('/api/barberos', requireAdmin, async (req, res) => {
+  const nombre = String(req.body.nombre || '').trim();
+  const especialidad = String(req.body.especialidad || '').trim() || 'Peluquero';
+  if (!nombre || nombre.length > 80 || especialidad.length > 120) {
+    return res.status(400).json({ error: 'Ingresá un nombre de hasta 80 caracteres y una especialidad de hasta 120.' });
+  }
+  try {
+    const barber = await dbRunAsync(
+      'INSERT INTO barberos (nombre, especialidad) VALUES (?, ?)',
+      [nombre, especialidad]
+    );
+    res.status(201).json({ id: barber.lastID, nombre, especialidad });
+  } catch (error) {
+    res.status(500).json({ error: error.message || 'No se pudo agregar el peluquero.' });
+  }
 });
 
 app.get('/api/turnos', async (req, res) => {
@@ -244,6 +300,11 @@ app.post('/api/turnos', async (req, res) => {
     if (!service) return res.status(400).json({ error: 'El servicio seleccionado no existe.' });
     const barber = await dbGetAsync('SELECT * FROM barberos WHERE id = ?', [barbero_id]);
     if (!barber) return res.status(400).json({ error: 'El barbero seleccionado no existe.' });
+    const assignment = await dbGetAsync(
+      'SELECT 1 AS asignado FROM barbero_servicios WHERE barbero_id = ? AND servicio_id = ?',
+      [barbero_id, servicio_id]
+    );
+    if (!assignment) return res.status(400).json({ error: 'Ese servicio no está disponible con el peluquero elegido.' });
     const occupied = await dbGetAsync(
       "SELECT id FROM turnos WHERE barbero_id = ? AND fecha = ? AND hora = ? AND estado != 'cancelado'",
       [barbero_id, fecha, hora]
@@ -342,7 +403,7 @@ app.delete('/api/turnos/:id/cliente', async (req, res) => {
   }
 });
 
-app.patch('/api/turnos/:id', requireAdmin, (req, res) => {
+app.patch('/api/turnos/:id', requireAdmin, async (req, res) => {
   const { cliente_nombre, cliente_whatsapp, servicio_id, barbero_id, fecha, hora } = req.body;
   if (!cliente_nombre || !cliente_whatsapp || !servicio_id || !barbero_id || !fecha || !hora) {
     return res.status(400).json({ error: 'Completá todos los datos del turno.' });
@@ -357,66 +418,114 @@ app.patch('/api/turnos/:id', requireAdmin, (req, res) => {
     return res.status(400).json({ error: 'Elegí un horario futuro entre las 09:00 y las 20:00, de martes a sábado.' });
   }
 
-  db.get('SELECT id FROM servicios WHERE id = ?', [servicio_id], (serviceError, servicio) => {
-    if (serviceError) return res.status(500).json({ error: serviceError.message });
-    if (!servicio) return res.status(400).json({ error: 'El servicio seleccionado no existe.' });
+  try {
+    const service = await dbGetAsync('SELECT id FROM servicios WHERE id = ?', [servicio_id]);
+    if (!service) return res.status(400).json({ error: 'El servicio seleccionado no existe.' });
+    const barber = await dbGetAsync('SELECT id FROM barberos WHERE id = ?', [barbero_id]);
+    if (!barber) return res.status(400).json({ error: 'El barbero seleccionado no existe.' });
+    const assignment = await dbGetAsync(
+      'SELECT 1 AS asignado FROM barbero_servicios WHERE barbero_id = ? AND servicio_id = ?',
+      [barbero_id, servicio_id]
+    );
+    if (!assignment) return res.status(400).json({ error: 'Ese servicio no está disponible con el peluquero elegido.' });
+    const occupied = await dbGetAsync(
+      'SELECT id FROM turnos WHERE barbero_id = ? AND fecha = ? AND hora = ? AND id != ?',
+      [barbero_id, fecha, hora, req.params.id]
+    );
+    if (occupied) return res.status(400).json({ error: 'Ese horario ya fue reservado. Elegí otro.' });
 
-    db.get('SELECT id FROM barberos WHERE id = ?', [barbero_id], (barberError, barbero) => {
-      if (barberError) return res.status(500).json({ error: barberError.message });
-      if (!barbero) return res.status(400).json({ error: 'El barbero seleccionado no existe.' });
+    const update = await dbRunAsync(
+      'UPDATE turnos SET cliente_nombre = ?, cliente_whatsapp = ?, servicio_id = ?, barbero_id = ?, fecha = ?, hora = ? WHERE id = ?',
+      [cliente_nombre.trim(), cliente_whatsapp.trim(), servicio_id, barbero_id, fecha, hora, req.params.id]
+    );
+    if (!update.changes) return res.status(404).json({ error: 'Turno no encontrado.' });
+    recordBookingEvent('turno_reprogramado', { id: Number(req.params.id), cliente_nombre: cliente_nombre.trim(), fecha, hora });
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
 
-      db.get(
-        'SELECT id FROM turnos WHERE barbero_id = ? AND fecha = ? AND hora = ? AND id != ?',
-        [barbero_id, fecha, hora, req.params.id],
-        (conflictError, ocupado) => {
-          if (conflictError) return res.status(500).json({ error: conflictError.message });
-          if (ocupado) return res.status(400).json({ error: 'Ese horario ya fue reservado. Elegí otro.' });
+async function validateBarberIds(barberIds) {
+  if (!Array.isArray(barberIds) || !barberIds.length
+    || barberIds.some((id) => !Number.isInteger(id) || id < 1)
+    || new Set(barberIds).size !== barberIds.length) {
+    return false;
+  }
+  const placeholders = barberIds.map(() => '?').join(', ');
+  const barbers = await dbAllAsync(`SELECT id FROM barberos WHERE id IN (${placeholders})`, barberIds);
+  return barbers.length === barberIds.length;
+}
 
-          db.run(
-            `UPDATE turnos SET cliente_nombre = ?, cliente_whatsapp = ?, servicio_id = ?, barbero_id = ?, fecha = ?, hora = ? WHERE id = ?`,
-            [cliente_nombre.trim(), cliente_whatsapp.trim(), servicio_id, barbero_id, fecha, hora, req.params.id],
-            function (updateError) {
-              if (updateError) return res.status(500).json({ error: updateError.message });
-              if (this.changes === 0) return res.status(404).json({ error: 'Turno no encontrado.' });
-              recordBookingEvent('turno_reprogramado', { id: Number(req.params.id), cliente_nombre: cliente_nombre.trim(), fecha, hora });
-              res.json({ ok: true });
-            }
-          );
-        }
+async function replaceServiceBarbers(serviceId, barberIds) {
+  await dbRunAsync('DELETE FROM barbero_servicios WHERE servicio_id = ?', [serviceId]);
+  for (const barberId of barberIds) {
+    await dbRunAsync('INSERT INTO barbero_servicios (barbero_id, servicio_id) VALUES (?, ?)', [barberId, serviceId]);
+  }
+}
+
+app.post('/api/servicios', requireAdmin, async (req, res) => {
+  const { nombre, precio, duracion, barbero_ids } = req.body;
+  if (!nombre || !Number.isFinite(Number(precio)) || Number(precio) < 0 || !Number.isFinite(Number(duracion)) || Number(duracion) <= 0) {
+    return res.status(400).json({ error: 'Ingresá nombre, precio y duración válidos.' });
+  }
+  try {
+    if (!await validateBarberIds(barbero_ids)) return res.status(400).json({ error: 'Elegí uno o más peluqueros válidos para este servicio.' });
+    await dbRunAsync('BEGIN IMMEDIATE');
+    try {
+      const service = await dbRunAsync(
+        'INSERT INTO servicios (nombre, precio, duracion) VALUES (?, ?, ?)',
+        [nombre.trim(), Number(precio), Number(duracion)]
       );
-    });
-  });
-});
-
-app.post('/api/servicios', requireAdmin, (req, res) => {
-  const { nombre, precio, duracion } = req.body;
-  if (!nombre || !Number.isFinite(Number(precio)) || Number(precio) < 0 || !Number.isFinite(Number(duracion)) || Number(duracion) <= 0) {
-    return res.status(400).json({ error: 'Ingresá nombre, precio y duración válidos.' });
-  }
-  db.run(
-    'INSERT INTO servicios (nombre, precio, duracion) VALUES (?, ?, ?)',
-    [nombre.trim(), Number(precio), Number(duracion)],
-    function (error) {
-      if (error) return res.status(500).json({ error: error.message });
-      res.status(201).json({ id: this.lastID, nombre: nombre.trim(), precio: Number(precio), duracion: Number(duracion) });
+      await replaceServiceBarbers(service.lastID, barbero_ids);
+      await dbRunAsync('COMMIT');
+      res.status(201).json({ id: service.lastID, nombre: nombre.trim(), precio: Number(precio), duracion: Number(duracion) });
+    } catch (error) {
+      try {
+        await dbRunAsync('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('No se pudo revertir la creación del servicio:', rollbackError.message);
+      }
+      throw error;
     }
-  );
+  } catch (error) {
+    res.status(500).json({ error: error.message || 'No se pudo guardar el servicio.' });
+  }
 });
 
-app.patch('/api/servicios/:id', requireAdmin, (req, res) => {
-  const { nombre, precio, duracion } = req.body;
+app.patch('/api/servicios/:id', requireAdmin, async (req, res) => {
+  const { nombre, precio, duracion, barbero_ids } = req.body;
   if (!nombre || !Number.isFinite(Number(precio)) || Number(precio) < 0 || !Number.isFinite(Number(duracion)) || Number(duracion) <= 0) {
     return res.status(400).json({ error: 'Ingresá nombre, precio y duración válidos.' });
   }
-  db.run(
-    'UPDATE servicios SET nombre = ?, precio = ?, duracion = ? WHERE id = ?',
-    [nombre.trim(), Number(precio), Number(duracion), req.params.id],
-    function (error) {
-      if (error) return res.status(500).json({ error: error.message });
-      if (this.changes === 0) return res.status(404).json({ error: 'Servicio no encontrado.' });
+  try {
+    if (!await validateBarberIds(barbero_ids)) return res.status(400).json({ error: 'Elegí uno o más peluqueros válidos para este servicio.' });
+    const serviceId = Number(req.params.id);
+    if (!Number.isInteger(serviceId) || serviceId < 1) return res.status(404).json({ error: 'Servicio no encontrado.' });
+    await dbRunAsync('BEGIN IMMEDIATE');
+    try {
+      const update = await dbRunAsync(
+        'UPDATE servicios SET nombre = ?, precio = ?, duracion = ? WHERE id = ?',
+        [nombre.trim(), Number(precio), Number(duracion), serviceId]
+      );
+      if (!update.changes) {
+        await dbRunAsync('ROLLBACK');
+        return res.status(404).json({ error: 'Servicio no encontrado.' });
+      }
+      await replaceServiceBarbers(serviceId, barbero_ids);
+      await dbRunAsync('COMMIT');
       res.json({ ok: true });
+    } catch (error) {
+      try {
+        await dbRunAsync('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('No se pudo revertir la actualización del servicio:', rollbackError.message);
+      }
+      throw error;
     }
-  );
+  } catch (error) {
+    res.status(500).json({ error: error.message || 'No se pudo actualizar el servicio.' });
+  }
 });
 
 app.delete('/api/servicios/:id', requireAdmin, (req, res) => {
@@ -448,6 +557,11 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-app.listen(PORT, () => {
-  console.log(`PROA AL FILO corriendo en http://localhost:${PORT}`);
-});
+initializeDatabase()
+  .then(() => app.listen(PORT, () => {
+    console.log(`PROA AL FILO corriendo en http://localhost:${PORT}`);
+  }))
+  .catch((error) => {
+    console.error('No se pudo inicializar la base de datos:', error);
+    process.exitCode = 1;
+  });
