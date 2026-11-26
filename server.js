@@ -34,9 +34,14 @@ async function initializeDatabase() {
     CREATE TABLE IF NOT EXISTS barberos (
       id INTEGER PRIMARY KEY,
       nombre TEXT NOT NULL,
-      especialidad TEXT NOT NULL
+      especialidad TEXT NOT NULL,
+      foto TEXT
     )
   `);
+  const barberColumns = await dbAllAsync('PRAGMA table_info(barberos)');
+  if (!barberColumns.some((column) => column.name === 'foto')) {
+    await dbRunAsync('ALTER TABLE barberos ADD COLUMN foto TEXT');
+  }
   await dbRunAsync(`
     CREATE TABLE IF NOT EXISTS servicios (
       id INTEGER PRIMARY KEY,
@@ -122,7 +127,7 @@ async function initializeDatabase() {
 }
 
 app.use(cors({ origin: true, credentials: true }));
-app.use(express.json());
+app.use(express.json({ limit: '3mb' }));
 app.get('/favicon.svg', (req, res) => {
   fs.readFile(path.join(__dirname, 'public', 'images', 'logo.jpg'), (error, logo) => {
     if (error) return res.status(404).end();
@@ -210,7 +215,7 @@ app.get('/api/barberos', (req, res) => {
     if (err) return res.status(500).json({ error: err.message });
     const barbers = new Map();
     for (const row of rows) {
-      if (!barbers.has(row.id)) barbers.set(row.id, { id: row.id, nombre: row.nombre, especialidad: row.especialidad, servicios: [] });
+      if (!barbers.has(row.id)) barbers.set(row.id, { id: row.id, nombre: row.nombre, especialidad: row.especialidad, foto: row.foto, servicios: [] });
       if (row.servicio_id !== null) {
         barbers.get(row.id).servicios.push({
           id: row.servicio_id,
@@ -227,15 +232,20 @@ app.get('/api/barberos', (req, res) => {
 app.post('/api/barberos', requireAdmin, async (req, res) => {
   const nombre = String(req.body.nombre || '').trim();
   const especialidad = String(req.body.especialidad || '').trim() || 'Peluquero';
+  const foto = req.body.foto || null;
+  const fotoMatch = typeof foto === 'string' ? foto.match(/^data:image\/(?:jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/) : null;
   if (!nombre || nombre.length > 80 || especialidad.length > 120) {
     return res.status(400).json({ error: 'Ingresá un nombre de hasta 80 caracteres y una especialidad de hasta 120.' });
   }
+  if (foto && (!fotoMatch || Buffer.from(fotoMatch[1], 'base64').length > 1.5 * 1024 * 1024)) {
+    return res.status(400).json({ error: 'La foto debe ser JPG, PNG o WebP y no superar 1,5 MB.' });
+  }
   try {
     const barber = await dbRunAsync(
-      'INSERT INTO barberos (nombre, especialidad) VALUES (?, ?)',
-      [nombre, especialidad]
+      'INSERT INTO barberos (nombre, especialidad, foto) VALUES (?, ?, ?)',
+      [nombre, especialidad, foto]
     );
-    res.status(201).json({ id: barber.lastID, nombre, especialidad });
+    res.status(201).json({ id: barber.lastID, nombre, especialidad, foto });
   } catch (error) {
     res.status(500).json({ error: error.message || 'No se pudo agregar el peluquero.' });
   }

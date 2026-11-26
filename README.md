@@ -22,7 +22,7 @@ La base de datos se crea automáticamente en `database/barberia.db` junto con la
 
 - `GET /api/servicios`
 - `GET /api/barberos`
-- `POST /api/barberos` (agregar peluquero desde administración)
+- `POST /api/barberos` (agregar peluquero desde administración; admite `foto` opcional como imagen JPG, PNG o WebP de hasta 1,5 MB)
 - `POST /api/servicios` y `PATCH /api/servicios/:id` (requieren `barbero_ids` con uno o más peluqueros)
 - `GET /api/turnos`
 - `GET /api/turnos?fecha=AAAA-MM-DD`
